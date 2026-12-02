@@ -1,0 +1,134 @@
+name: CI-CD Backend DAS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: backend-das-release
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    name: Compilar, probar y publicar imagen
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      imagen: ${{ steps.referencia.outputs.imagen }}
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: das_test
+          POSTGRES_USER: das_test
+          POSTGRES_PASSWORD: solo_para_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U das_test -d das_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Preparar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Compilar y ejecutar pruebas
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/das_test
+          SPRING_DATASOURCE_USERNAME: das_test
+          POSTGRES_PASSWORD: solo_para_ci
+          SPRING_JPA_HIBERNATE_DDL_AUTO: create-drop
+        run: bash mvnw -B -DfailIfNoTests=true clean verify
+
+      - name: Definir versión de la imagen
+        id: referencia
+        run: |
+          imagen="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/das-backend:sha-${GITHUB_SHA}"
+          echo "imagen=$imagen" >> "$GITHUB_OUTPUT"
+          echo "Imagen: $imagen" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Iniciar sesión en GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir y publicar imagen Docker
+        env:
+          IMAGEN: ${{ steps.referencia.outputs.imagen }}
+        run: |
+          docker build --platform linux/amd64 -t "$IMAGEN" .
+          docker push "$IMAGEN"
+
+  desplegar:
+    name: Desplegar en Render y probar login
+    needs: publicar
+    if: ${{ vars.RENDER_SERVICE_ID != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+
+    steps:
+      - name: Desplegar la versión publicada y esperar a que esté activa
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          IMAGEN: ${{ needs.publicar.outputs.imagen }}
+        run: |
+          api="https://api.render.com/v1/services/$SERVICE_ID/deploys"
+          auth="Authorization: Bearer $RENDER_API_KEY"
+          body=$(jq -n --arg imagen "$IMAGEN" '{imageUrl: $imagen}')
+
+          respuesta=$(curl --fail-with-body -sS -X POST "$api" \
+            -H "$auth" -H "Content-Type: application/json" -d "$body")
+          deploy_id=$(jq -er '.id' <<< "$respuesta")
+          echo "Despliegue de Render: $deploy_id"
+
+          for intento in {1..100}; do
+            respuesta=$(curl --retry 3 -fsS -H "$auth" "$api/$deploy_id")
+            estado=$(jq -er '.status' <<< "$respuesta")
+            echo "Estado: $estado"
+
+            case "$estado" in
+              live) exit 0 ;;
+              *failed|canceled|deactivated) exit 1 ;;
+            esac
+            sleep 10
+          done
+
+          echo "Render no llegó al estado live dentro del plazo."
+          exit 1
+
+      - name: Prueba de humo del login
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          SMOKE_USER: ${{ secrets.SMOKE_USER }}
+          SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
+        run: |
+          body=$(jq -n --arg u "$SMOKE_USER" --arg p "$SMOKE_PASSWORD" \
+            '{usuario: $u, password: $p}')
+
+          respuesta=$(curl -fsS --max-time 60 \
+            -X POST "${BACKEND_URL%/}/api/auth/login" \
+            -H "Content-Type: application/json" -d "$body")
+
+          jq -e --arg u "$SMOKE_USER" \
+            '(.usuario == $u) and (.token | type == "string" and length > 0)' \
+            <<< "$respuesta" > /dev/null
+
+          echo "Prueba de humo aprobada: el backend autenticó al usuario y devolvió un token."
